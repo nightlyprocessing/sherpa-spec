@@ -140,7 +140,11 @@ def _secure_read(root: Path, relative_path: str, limit: int) -> bytes:
             next_fd = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=current_fd)
             opened_fds.append(next_fd)
             current_fd = next_fd
-        file_fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=current_fd)
+        # Do not block if a non-regular file is substituted before fstat.
+        file_fd = os.open(
+            parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+            dir_fd=current_fd,
+        )
         opened_fds.append(file_fd)
         metadata = os.fstat(file_fd)
         if not stat.S_ISREG(metadata.st_mode):
@@ -272,17 +276,14 @@ def _parse_policy(raw: bytes) -> TrustPolicy:
 
 def load_trust_policy(path: str | os.PathLike[str]) -> TrustPolicy:
     """Load a small policy file; its location and integrity are host responsibilities."""
-    policy_path = Path(path)
-    try:
-        if policy_path.is_symlink() or not policy_path.is_file() or policy_path.stat().st_size > MAX_POLICY_BYTES:
-            raise VerificationError("Trust policy must be a bounded regular file, not a symlink")
-        raw = policy_path.read_bytes()
-    except VerificationError:
-        raise
-    except OSError as exc:
-        raise VerificationError("Unable to read trust policy") from exc
-    if len(raw) > MAX_POLICY_BYTES:
-        raise VerificationError("Trust policy exceeds the size limit")
+    # Walk from the absolute anchor so parent components are also no-follow.
+    # Validate and read the same descriptor; never resolve symlinks first.
+    policy_path = Path(os.path.abspath(path))
+    raw = _secure_read(
+        Path(policy_path.anchor),
+        policy_path.relative_to(policy_path.anchor).as_posix(),
+        MAX_POLICY_BYTES,
+    )
     return _parse_policy(raw)
 
 

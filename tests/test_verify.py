@@ -7,12 +7,14 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from sherpa_security.verify import (
-    ATTESTATION_TYPE, POLICY_TYPE, VerificationError,
+    ATTESTATION_TYPE, MAX_POLICY_BYTES, POLICY_TYPE, VerificationError,
     _parse_attestation, _parse_policy, _secure_read, load_verified,
     load_trust_policy,
 )
@@ -160,6 +162,61 @@ class VerificationTests(unittest.TestCase):
         link.symlink_to(actual)
         with self.assertRaises(VerificationError):
             load_trust_policy(link)
+
+    def test_policy_regular_file_loads(self):
+        path = self.root / "policy.json"
+        path.write_text(json.dumps(self.policy_data))
+        self.assertEqual(load_trust_policy(path), self.policy())
+
+    def test_policy_size_limit_is_enforced(self):
+        path = self.root / "policy.json"
+        path.write_bytes(b" " * (MAX_POLICY_BYTES + 1))
+        with self.assertRaisesRegex(VerificationError, "size limit"):
+            load_trust_policy(path)
+
+    @unittest.skipUnless(os.name == "posix" and hasattr(os, "O_NOFOLLOW"), "requires POSIX secure reads")
+    def test_policy_symlink_parent_is_rejected(self):
+        actual = self.root / "actual"
+        actual.mkdir()
+        (actual / "policy.json").write_text(json.dumps(self.policy_data))
+        link = self.root / "linked"
+        link.symlink_to(actual, target_is_directory=True)
+        with self.assertRaises(VerificationError):
+            load_trust_policy(link / "policy.json")
+
+    @unittest.skipUnless(os.name == "posix" and hasattr(os, "O_NOFOLLOW"), "requires POSIX secure reads")
+    def test_policy_substituted_before_open_is_rejected(self):
+        path = self.root / "policy.json"
+        path.write_text(json.dumps(self.policy_data))
+        replacement = self.root / "replacement.json"
+        replacement.write_text(json.dumps(self.policy_data))
+        real_open = os.open
+
+        def substitute_before_open(name, flags, *args, **kwargs):
+            if name == "policy.json":
+                path.unlink()
+                path.symlink_to(replacement)
+            return real_open(name, flags, *args, **kwargs)
+
+        with patch("sherpa_security.verify.os.open", side_effect=substitute_before_open):
+            with self.assertRaises(VerificationError):
+                load_trust_policy(path)
+
+    @unittest.skipUnless(os.name == "posix" and hasattr(os, "mkfifo"), "requires POSIX FIFOs")
+    def test_policy_fifo_is_rejected_without_waiting_for_writer(self):
+        path = self.root / "policy.json"
+        os.mkfifo(path)
+        # Isolate the blocking regression so a failure cannot hang the suite.
+        result = subprocess.run(
+            [sys.executable, "-c", (
+                "import sys; "
+                "from sherpa_security.verify import load_trust_policy; "
+                "load_trust_policy(sys.argv[1])"
+            ), str(path)],
+            capture_output=True, timeout=5, check=False,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"Not a regular file", result.stderr)
 
     def test_boolean_size_is_not_accepted_as_integer(self):
         data = dict(self.policy_data, max_artifact_bytes=True)
