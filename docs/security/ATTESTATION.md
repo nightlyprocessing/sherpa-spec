@@ -88,3 +88,12 @@ attestation extension and evidence policy.
 The current reference implementation uses POSIX directory-relative opens with
 no-follow flags. It fails closed on Windows until an equivalent race-resistant
 platform backend is implemented.
+
+Trust-policy loading uses the same bounded, descriptor-based read as artifact
+loading. Every policy path component must be a real directory or regular file,
+not a symlink; installations with symlinked configuration directories must
+provide the direct path. Non-regular files are rejected without waiting for a
+FIFO writer. This prevents a check-then-reopen gap, but does not authenticate
+the policy itself: its provisioning, permissions, and integrity remain host
+responsibilities. The separate Cosign binary hash-to-execution review is still
+required.
